@@ -1,0 +1,1248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>RT Scheduler Pro — RMS & EDF Simulator</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  font-family:'Plus Jakarta Sans',sans-serif;
+  background:#F0F4FF;
+  color:#111827;
+  min-height:100vh;
+  overflow-x:hidden;
+}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:#E8EDF8}
+::-webkit-scrollbar-thumb{background:#A5B4FC;border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:#818CF8}
+input,button,select,textarea{font-family:'Plus Jakarta Sans',sans-serif}
+input[type=number]{-moz-appearance:textfield}
+input[type=number]::-webkit-outer-spin-button,
+input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}
+button{cursor:pointer}
+
+@keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+@keyframes progressFill{from{width:0}to{width:var(--w)}}
+
+.anim-slide{animation:slideUp 0.25s ease forwards}
+.anim-fade{animation:fadeIn 0.3s ease forwards}
+.pulse{animation:pulse 1.4s ease-in-out infinite}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useReducer, useEffect, useRef, useCallback, useMemo } = React;
+
+/* ═══════════════════════════════════════
+   DESIGN SYSTEM
+═══════════════════════════════════════ */
+const C = {
+  bg:       '#F0F4FF',
+  surface:  '#FFFFFF',
+  surfaceAlt:'#F8FAFF',
+  border:   '#E2E8F8',
+  borderMed:'#C7D2F0',
+
+  ink1:  '#0F172A',   // headings
+  ink2:  '#1E293B',   // body
+  ink3:  '#334155',   // secondary text — no gray
+
+  blue:  '#3B5BDB',
+  blueL: '#748FFC',
+  blueXL:'#EEF2FF',
+
+  red:   '#E03131',
+  redL:  '#FF6B6B',
+  redXL: '#FFF0F0',
+
+  teal:  '#0D9488',
+  tealL: '#2DD4BF',
+  tealXL:'#F0FDFA',
+
+  amber: '#D97706',
+  amberL:'#FBBF24',
+  amberXL:'#FFFBEB',
+
+  violet:'#7C3AED',
+  violetXL:'#F5F3FF',
+
+  shadow: '0 1px 8px rgba(59,91,219,0.10)',
+  shadowMd:'0 4px 20px rgba(59,91,219,0.14)',
+  shadowLg:'0 8px 40px rgba(59,91,219,0.18)',
+  r:  '12px',
+  rSm:'8px',
+  rLg:'18px',
+};
+
+const TASK_PALETTE = [
+  '#3B5BDB','#E03131','#0D9488','#D97706','#7C3AED',
+  '#C2255C','#2F9E44','#1971C2','#E67700','#5C7CFA',
+];
+
+/* ═══════════════════════════════════════
+   ENGINE
+═══════════════════════════════════════ */
+function gcd(a,b){return b===0?a:gcd(b,a%b)}
+function lcm(a,b){return(a*b)/gcd(a,b)}
+function hyperperiod(tasks){return tasks.reduce((a,t)=>lcm(a,t.T),1)}
+function rmsBound(n){return n*(Math.pow(2,1/n)-1)}
+function checkSched(tasks){
+  if(!tasks.length)return{U:0,bound:1,ok:true};
+  const n=tasks.length,U=tasks.reduce((s,t)=>s+t.C/t.T,0),bound=rmsBound(n);
+  return{U,bound,ok:U<=bound};
+}
+function getRMSPrio(tasks){
+  const s=[...tasks].sort((a,b)=>a.T-b.T),p={};
+  s.forEach((t,i)=>p[t.id]=i);return p;
+}
+function runFullSim(tasks,algorithm){
+  if(!tasks.length)return{timeline:[],logs:[],metrics:{cpuBusy:0,misses:0,preemptions:0,total:0}};
+  const hp=hyperperiod(tasks),N=hp*2;
+  const rmsPrio=getRMSPrio(tasks);
+  let Q=[],timeline=[],logs=[],metrics={cpuBusy:0,misses:0,preemptions:0,total:0};
+  let prevId=null;
+  for(let tick=0;tick<N;tick++){
+    for(const t of tasks){
+      if(tick%t.T===0){
+        Q.push({jobId:`${t.id}-${tick}`,taskId:t.id,label:t.label,C:t.C,
+          remaining:t.C,absDeadline:tick+t.D,color:t.color});
+        logs.push({tick,type:'release',msg:`${t.label} released — deadline t=${tick+t.D}`});
+      }
+    }
+    const exp=Q.filter(j=>j.absDeadline<=tick&&j.remaining>0);
+    exp.forEach(j=>{
+      logs.push({tick,type:'miss',msg:`${j.label} MISSED deadline at t=${j.absDeadline}`});
+      metrics.misses++;
+    });
+    Q=Q.filter(j=>!(j.absDeadline<=tick&&j.remaining>0));
+    let best=null;
+    if(Q.length){
+      best=algorithm==='RMS'
+        ?Q.reduce((a,b)=>rmsPrio[a.taskId]<rmsPrio[b.taskId]?a:b)
+        :Q.reduce((a,b)=>a.absDeadline<b.absDeadline?a:b);
+    }
+    if(prevId&&best&&prevId!==best.taskId){
+      metrics.preemptions++;
+      logs.push({tick,type:'preempt',msg:`Preemption — ${best.label} takes CPU at t=${tick}`});
+    }
+    metrics.total++;
+    if(best){
+      timeline.push({tick,taskId:best.taskId,label:best.label,color:best.color,type:'run'});
+      best.remaining--;metrics.cpuBusy++;
+      if(best.remaining===0){
+        logs.push({tick,type:'done',msg:`${best.label} completed at t=${tick+1}`});
+        Q=Q.filter(j=>j.jobId!==best.jobId);
+      }else{Q=Q.map(j=>j.jobId===best.jobId?best:j)}
+      prevId=best.taskId;
+    }else{
+      timeline.push({tick,taskId:null,type:'idle'});
+      prevId=null;
+    }
+  }
+  return{timeline,logs,metrics};
+}
+
+/* ═══════════════════════════════════════
+   GANTT CANVAS  — taller rows, bigger fonts
+═══════════════════════════════════════ */
+function GanttCanvas({timeline,tasks,tick}){
+  const ref=useRef(null);
+  const CELL=28, LW=72, RH=44, HEAD=28, PAD_BOT=10;
+
+  useEffect(()=>{
+    const cv=ref.current;if(!cv)return;
+    const ctx=cv.getContext('2d');
+    const n=Math.max(timeline.length,1);
+    const rows=tasks.map(t=>({id:t.id,label:t.label,color:t.color}));
+    const W=LW+n*CELL+8;
+    const H=HEAD+(rows.length+1)*RH+PAD_BOT;
+    cv.width=W;cv.height=H;
+
+    // Crisp background
+    ctx.fillStyle='#FAFBFF';ctx.fillRect(0,0,W,H);
+
+    // Alternating row bands
+    rows.forEach((row,ri)=>{
+      const y=HEAD+ri*RH;
+      ctx.fillStyle=ri%2===0?'#FAFBFF':'#F2F5FF';
+      ctx.fillRect(LW,y,W-LW,RH);
+    });
+    // IDLE row
+    ctx.fillStyle='#F5F7FF';
+    ctx.fillRect(LW,HEAD+rows.length*RH,W-LW,RH);
+
+    // Grid lines every 5 ticks
+    for(let t=0;t<=n;t++){
+      const x=LW+t*CELL;
+      if(t%5===0){
+        ctx.strokeStyle='#CBD5F0';ctx.lineWidth=1;
+        ctx.beginPath();ctx.moveTo(x,HEAD-4);ctx.lineTo(x,H-PAD_BOT);ctx.stroke();
+        // time label
+        ctx.fillStyle='#334155';
+        ctx.font='500 11px "JetBrains Mono","Courier New",monospace';
+        ctx.fillText(t,x-(t>=10?7:4),HEAD-8);
+      } else {
+        ctx.strokeStyle='#E8EDF8';ctx.lineWidth=0.5;
+        ctx.beginPath();ctx.moveTo(x,HEAD);ctx.lineTo(x,H-PAD_BOT);ctx.stroke();
+      }
+    }
+
+    // Row labels + left accent
+    rows.forEach((row,ri)=>{
+      const y=HEAD+ri*RH;
+      // colored left bar
+      ctx.fillStyle=row.color;
+      ctx.fillRect(0,y+4,5,RH-8);
+      // label
+      ctx.fillStyle='#0F172A';
+      ctx.font='700 13px "Plus Jakarta Sans",sans-serif';
+      ctx.fillText(row.label,12,y+RH/2+5);
+    });
+    // IDLE label
+    const iy=HEAD+rows.length*RH;
+    ctx.fillStyle='#475569';ctx.fillRect(0,iy+4,5,RH-8);
+    ctx.fillStyle='#334155';
+    ctx.font='600 12px "Plus Jakarta Sans",sans-serif';
+    ctx.fillText('IDLE',12,iy+RH/2+5);
+
+    // Horizontal separators
+    for(let i=0;i<=rows.length+1;i++){
+      const y=HEAD+i*RH;
+      ctx.strokeStyle='#DDE4F5';ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();
+    }
+
+    // Left column separator
+    ctx.strokeStyle='#C7D2F0';ctx.lineWidth=1.5;
+    ctx.beginPath();ctx.moveTo(LW,0);ctx.lineTo(LW,H);ctx.stroke();
+
+    // Execution blocks
+    timeline.forEach((e,t)=>{
+      const x=LW+t*CELL;
+      if(e.type==='idle'){
+        // Subtle hatched idle
+        ctx.fillStyle='#E8EDF8';
+        ctx.fillRect(x+1,iy+6,CELL-2,RH-12);
+        ctx.strokeStyle='#C7D2F0';ctx.lineWidth=0.5;
+        ctx.setLineDash([2,3]);
+        ctx.strokeRect(x+1,iy+6,CELL-2,RH-12);
+        ctx.setLineDash([]);
+      }else{
+        const ri=rows.findIndex(r=>r.id===e.taskId);if(ri<0)return;
+        const y=HEAD+ri*RH;
+        const bx=x+2,by=y+5,bw=CELL-4,bh=RH-10,r=5;
+        // Shadow effect
+        ctx.fillStyle='rgba(0,0,0,0.08)';
+        ctx.beginPath();
+        roundRect(ctx,bx+1,by+1,bw,bh,r);
+        ctx.fill();
+        // Main block
+        ctx.fillStyle=e.color;
+        ctx.beginPath();
+        roundRect(ctx,bx,by,bw,bh,r);
+        ctx.fill();
+        // Shine overlay
+        const grad=ctx.createLinearGradient(bx,by,bx,by+bh/2);
+        grad.addColorStop(0,'rgba(255,255,255,0.22)');
+        grad.addColorStop(1,'rgba(255,255,255,0)');
+        ctx.fillStyle=grad;
+        ctx.beginPath();roundRect(ctx,bx,by,bw,bh/2,r);ctx.fill();
+        // Label
+        ctx.fillStyle='#FFFFFF';
+        ctx.font='700 11px "Plus Jakarta Sans",sans-serif';
+        const tw=ctx.measureText(e.label).width;
+        ctx.fillText(e.label,bx+bw/2-tw/2,by+bh/2+4);
+      }
+    });
+
+    // Current-tick cursor
+    if(tick>0&&tick<n){
+      const cx=LW+tick*CELL;
+      ctx.strokeStyle=C.red;ctx.lineWidth=2;ctx.setLineDash([5,4]);
+      ctx.beginPath();ctx.moveTo(cx,HEAD-4);ctx.lineTo(cx,H-PAD_BOT);ctx.stroke();
+      ctx.setLineDash([]);
+      // Arrowhead
+      ctx.fillStyle=C.red;
+      ctx.beginPath();ctx.moveTo(cx,HEAD);ctx.lineTo(cx-5,HEAD-10);ctx.lineTo(cx+5,HEAD-10);
+      ctx.closePath();ctx.fill();
+      // Tick label box
+      ctx.fillStyle=C.red;
+      const lbl='t='+tick;
+      const lw=ctx.measureText(lbl).width+8;
+      ctx.beginPath();roundRect(ctx,cx-lw/2,HEAD-24,lw,14,3);ctx.fill();
+      ctx.fillStyle='#fff';
+      ctx.font='600 9px "JetBrains Mono",monospace';
+      ctx.fillText(lbl,cx-lw/2+4,HEAD-13);
+    }
+  },[timeline,tasks,tick]);
+
+  return <canvas ref={ref} style={{display:'block'}}/>;
+}
+
+function roundRect(ctx,x,y,w,h,r){
+  ctx.moveTo(x+r,y);ctx.lineTo(x+w-r,y);
+  ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r);ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h);ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r);ctx.quadraticCurveTo(x,y,x+r,y);
+}
+
+/* ═══════════════════════════════════════
+   SVG CHARTS
+═══════════════════════════════════════ */
+function Gauge({value,max=100,color,label,sub}){
+  const pct=Math.min((value/max)*100,100);
+  const r=36,cx=44,cy=44,circ=2*Math.PI*r;
+  return(
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6}}>
+      <svg width={88} height={88}>
+        <circle cx={cx} cy={cy} r={r} fill="none" stroke={C.border} strokeWidth={8}/>
+        <circle cx={cx} cy={cy} r={r} fill="none" stroke={color} strokeWidth={8}
+          strokeDasharray={`${(pct/100)*circ} ${circ}`} strokeLinecap="round"
+          transform={`rotate(-90 ${cx} ${cy})`}
+          style={{transition:'stroke-dasharray 0.6s ease'}}/>
+        <text x={cx} y={cy+6} textAnchor="middle" fill={C.ink1}
+          style={{fontSize:15,fontWeight:800,fontFamily:'Plus Jakarta Sans,sans-serif'}}>
+          {Math.round(pct)}%
+        </text>
+      </svg>
+      <div style={{textAlign:'center'}}>
+        <div style={{fontSize:12,fontWeight:700,color:C.ink2}}>{label}</div>
+        {sub&&<div style={{fontSize:11,color:C.ink3,marginTop:2}}>{sub}</div>}
+      </div>
+    </div>
+  );
+}
+
+function DonutChart({rms,edf,title}){
+  const total=rms+edf;
+  if(!total)return(
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6}}>
+      <div style={{fontSize:11,fontWeight:700,color:C.ink2}}>{title}</div>
+      <div style={{width:80,height:80,borderRadius:'50%',background:C.border,display:'flex',
+        alignItems:'center',justifyContent:'center',fontSize:12,color:C.ink3}}>0</div>
+    </div>
+  );
+  const r=30,cx=40,cy=40,circ=2*Math.PI*r;
+  const rmsDash=(rms/total)*circ;
+  return(
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6}}>
+      <div style={{fontSize:11,fontWeight:700,color:C.ink2}}>{title}</div>
+      <svg width={80} height={80}>
+        <circle cx={cx} cy={cy} r={r} fill="none" stroke={C.red} strokeWidth={12}/>
+        <circle cx={cx} cy={cy} r={r} fill="none" stroke={C.blue} strokeWidth={12}
+          strokeDasharray={`${rmsDash} ${circ}`}
+          transform={`rotate(-90 ${cx} ${cy})`}/>
+        <text x={cx} y={cy+5} textAnchor="middle" fill={C.ink1}
+          style={{fontSize:13,fontWeight:800,fontFamily:'Plus Jakarta Sans,sans-serif'}}>
+          {total}
+        </text>
+      </svg>
+      <div style={{display:'flex',gap:10,fontSize:10,fontWeight:600}}>
+        <span style={{color:C.blue}}>■ RMS {rms}</span>
+        <span style={{color:C.red}}>■ EDF {edf}</span>
+      </div>
+    </div>
+  );
+}
+
+function LineChart({rmsData,edfData,title}){
+  const ref=useRef(null);
+  useEffect(()=>{
+    const cv=ref.current;if(!cv)return;
+    const ctx=cv.getContext('2d');
+    const W=cv.width,H=cv.height;
+    const PAD={t:24,r:16,b:32,l:44};
+    const iW=W-PAD.l-PAD.r,iH=H-PAD.t-PAD.b;
+    ctx.clearRect(0,0,W,H);
+    ctx.fillStyle='#FAFBFF';ctx.fillRect(0,0,W,H);
+
+    const all=[...rmsData,...edfData];
+    const maxY=Math.max(...all,1)*1.2;
+    const n=Math.max(rmsData.length,edfData.length,2);
+
+    // Grid
+    for(let i=0;i<=4;i++){
+      const y=PAD.t+iH*(1-i/4);
+      ctx.strokeStyle='#E2E8F8';ctx.lineWidth=1;
+      ctx.beginPath();ctx.moveTo(PAD.l,y);ctx.lineTo(PAD.l+iW,y);ctx.stroke();
+      ctx.fillStyle='#334155';ctx.font='500 10px "JetBrains Mono",monospace';
+      ctx.fillText(Math.round(maxY*i/4),4,y+4);
+    }
+    // X labels
+    const step=Math.max(1,Math.floor(n/6));
+    for(let i=0;i<n;i+=step){
+      const x=PAD.l+i*(iW/(n-1));
+      ctx.fillStyle='#334155';ctx.font='500 9px "JetBrains Mono",monospace';
+      ctx.fillText(i*Math.max(1,Math.floor((rmsData.length||1)/n)),x-5,H-6);
+    }
+
+    function drawLine(data,color){
+      if(data.length<2)return;
+      // Fill area
+      ctx.fillStyle=color+'18';
+      ctx.beginPath();
+      data.forEach((v,i)=>{
+        const x=PAD.l+i*(iW/(data.length-1));
+        const y=PAD.t+iH*(1-v/maxY);
+        i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+      });
+      ctx.lineTo(PAD.l+(data.length-1)*(iW/(data.length-1)),PAD.t+iH);
+      ctx.lineTo(PAD.l,PAD.t+iH);ctx.closePath();ctx.fill();
+      // Line
+      ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.lineJoin='round';ctx.lineCap='round';
+      ctx.beginPath();
+      data.forEach((v,i)=>{
+        const x=PAD.l+i*(iW/(data.length-1));
+        const y=PAD.t+iH*(1-v/maxY);
+        i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+      });
+      ctx.stroke();
+    }
+    drawLine(edfData,C.red);
+    drawLine(rmsData,C.blue);
+  },[rmsData,edfData]);
+
+  return(
+    <div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}>
+        <span style={{fontSize:13,fontWeight:700,color:C.ink2}}>{title}</span>
+        <div style={{display:'flex',gap:14,fontSize:11,fontWeight:600}}>
+          <span style={{color:C.blue}}>━ RMS</span>
+          <span style={{color:C.red}}>━ EDF</span>
+        </div>
+      </div>
+      <canvas ref={ref} width={380} height={140}
+        style={{borderRadius:C.rSm,border:`1px solid ${C.border}`,
+          display:'block',width:'100%',height:'auto'}}/>
+    </div>
+  );
+}
+
+function BarChart({data,title}){
+  if(!data.length)return null;
+  const maxVal=Math.max(...data.flatMap(d=>[d.rms,d.edf]),1);
+  return(
+    <div>
+      <div style={{fontSize:13,fontWeight:700,color:C.ink2,marginBottom:14}}>{title}</div>
+      <div style={{display:'flex',flexDirection:'column',gap:14}}>
+        {data.map((d,i)=>(
+          <div key={i}>
+            <div style={{fontSize:12,fontWeight:600,color:C.ink2,marginBottom:6}}>{d.label}</div>
+            <div style={{display:'flex',flexDirection:'column',gap:5}}>
+              {[['RMS',d.rms,C.blue],['EDF',d.edf,C.red]].map(([algo,val,color])=>(
+                <div key={algo} style={{display:'flex',alignItems:'center',gap:10}}>
+                  <span style={{fontSize:10,width:28,color,fontWeight:700,
+                    fontFamily:'JetBrains Mono,monospace'}}>{algo}</span>
+                  <div style={{flex:1,height:10,background:C.border,borderRadius:5,overflow:'hidden'}}>
+                    <div style={{
+                      width:`${(val/maxVal)*100}%`,height:'100%',background:color,
+                      borderRadius:5,transition:'width 0.6s ease',
+                    }}/>
+                  </div>
+                  <span style={{fontSize:11,color:C.ink2,width:20,textAlign:'right',
+                    fontFamily:'JetBrains Mono,monospace',fontWeight:600}}>{val}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════
+   UI PRIMITIVES
+═══════════════════════════════════════ */
+function Card({children,style={},accent}){
+  return(
+    <div style={{
+      background:C.surface,borderRadius:C.r,
+      border:`1px solid ${C.border}`,
+      boxShadow:C.shadow,padding:'20px 22px',
+      ...(accent?{borderTop:`3px solid ${accent}`}:{}),
+      ...style,
+    }}>{children}</div>
+  );
+}
+
+function SectionHead({children,right}){
+  return(
+    <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:14}}>
+      <h3 style={{fontSize:15,fontWeight:800,color:C.ink1,letterSpacing:'-0.01em'}}>{children}</h3>
+      {right}
+    </div>
+  );
+}
+
+function Tag({children,color=C.blue}){
+  return(
+    <span style={{fontSize:10,fontWeight:700,padding:'3px 9px',borderRadius:20,
+      background:color+'18',color,letterSpacing:'0.04em',display:'inline-flex',
+      alignItems:'center',gap:4}}>
+      {children}
+    </span>
+  );
+}
+
+function MetricBox({label,value,color=C.blue,icon}){
+  return(
+    <div style={{background:C.surfaceAlt,borderRadius:C.rSm,
+      border:`1px solid ${C.border}`,padding:'14px 16px',
+      borderLeft:`3px solid ${color}`}}>
+      <div style={{fontSize:11,fontWeight:600,color:C.ink3,
+        letterSpacing:'0.06em',textTransform:'uppercase',marginBottom:6}}>{label}</div>
+      <div style={{fontSize:28,fontWeight:800,color,lineHeight:1,
+        fontFamily:'JetBrains Mono,monospace'}}>{value}</div>
+    </div>
+  );
+}
+
+function Btn({children,onClick,color=C.blue,ghost=false,disabled=false,style={}}){
+  const[hov,setHov]=useState(false);
+  return(
+    <button
+      onClick={onClick} disabled={disabled}
+      onMouseEnter={()=>setHov(true)} onMouseLeave={()=>setHov(false)}
+      style={{
+        padding:'9px 20px',borderRadius:C.rSm,fontWeight:700,fontSize:12,
+        letterSpacing:'0.03em',display:'inline-flex',alignItems:'center',gap:7,
+        transition:'all 0.18s',
+        border:ghost?`1.5px solid ${color}`:'none',
+        background:disabled?C.border:ghost?'transparent':hov?color+'dd':color,
+        color:disabled?C.ink3:ghost?color:'#fff',
+        boxShadow:!ghost&&!disabled?`0 2px 8px ${color}40`:'none',
+        cursor:disabled?'not-allowed':'pointer',
+        transform:hov&&!disabled?'translateY(-1px)':'translateY(0)',
+        ...style,
+      }}>{children}</button>
+  );
+}
+
+const FI = {
+  width:'100%',padding:'10px 13px',borderRadius:C.rSm,
+  border:`1.5px solid ${C.border}`,background:C.surfaceAlt,
+  color:C.ink1,fontSize:13,fontWeight:500,outline:'none',
+  transition:'border-color 0.2s, box-shadow 0.2s',
+};
+
+/* ═══════════════════════════════════════
+   LOG PANEL
+═══════════════════════════════════════ */
+const LOG_META={
+  release:{icon:'▶',color:C.blue},
+  done:   {icon:'✓',color:C.teal},
+  preempt:{icon:'⚡',color:C.amber},
+  miss:   {icon:'✗',color:C.red},
+};
+
+function LogPanel({logs}){
+  const botRef=useRef(null);
+  useEffect(()=>botRef.current?.scrollIntoView({behavior:'smooth'}),[logs.length]);
+  return(
+    <div style={{height:170,overflowY:'auto',background:C.surfaceAlt,borderRadius:C.rSm,
+      border:`1px solid ${C.border}`,padding:'10px 12px'}}>
+      {!logs.length&&(
+        <div style={{color:C.ink3,fontSize:12,padding:'6px 0'}}>
+          Press Start to begin simulation…
+        </div>
+      )}
+      {logs.map((log,i)=>{
+        const m=LOG_META[log.type]||{icon:'·',color:C.ink3};
+        return(
+          <div key={i} style={{display:'flex',gap:10,padding:'3px 0',
+            borderBottom:i<logs.length-1?`1px solid ${C.border}`:'none',alignItems:'flex-start'}}>
+            <span style={{color:C.ink3,fontSize:11,minWidth:30,flexShrink:0,
+              fontFamily:'JetBrains Mono,monospace',fontWeight:500}}>t={log.tick}</span>
+            <span style={{color:m.color,fontSize:12,minWidth:14,flexShrink:0,fontWeight:700}}>
+              {m.icon}
+            </span>
+            <span style={{fontSize:12,color:log.type==='miss'?C.red:C.ink2,
+              lineHeight:1.5,fontWeight:log.type==='miss'?600:400}}>{log.msg}</span>
+          </div>
+        );
+      })}
+      <div ref={botRef}/>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════
+   TASK PANEL
+═══════════════════════════════════════ */
+let colorIdx=0;
+const DEFAULT_TASKS=[
+  {id:'t1',label:'T1',C:1,T:4, D:4, color:'#3B5BDB'},
+  {id:'t2',label:'T2',C:2,T:6, D:6, color:'#E03131'},
+  {id:'t3',label:'T3',C:2,T:10,D:10,color:'#0D9488'},
+];
+
+function TaskRow({task,onEdit,onRemove}){
+  const[hov,setHov]=useState(false);
+  return(
+    <div className="anim-slide"
+      onMouseEnter={()=>setHov(true)} onMouseLeave={()=>setHov(false)}
+      style={{
+        display:'flex',alignItems:'center',gap:10,padding:'11px 13px',
+        borderRadius:C.rSm,border:`1.5px solid ${hov?task.color+60:C.border}`,
+        background:hov?task.color+'08':C.surfaceAlt,
+        transition:'all 0.18s',marginBottom:7,
+      }}>
+      <div style={{width:11,height:11,borderRadius:'50%',background:task.color,flexShrink:0,
+        boxShadow:`0 0 0 3px ${task.color}30`}}/>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:14,fontWeight:700,color:C.ink1}}>{task.label}</div>
+        <div style={{fontSize:11,color:C.ink3,marginTop:1,fontFamily:'JetBrains Mono,monospace',fontWeight:500}}>
+          C={task.C} · T={task.T} · D={task.D} · U={(task.C/task.T).toFixed(2)}
+        </div>
+      </div>
+      <div style={{display:'flex',gap:5}}>
+        <button onClick={()=>onEdit(task)}
+          style={{width:28,height:28,borderRadius:7,border:`1px solid ${C.border}`,
+            background:C.surfaceAlt,color:C.blue,fontSize:12,display:'flex',
+            alignItems:'center',justifyContent:'center',transition:'all 0.15s'}}>✎</button>
+        <button onClick={()=>onRemove(task.id)}
+          style={{width:28,height:28,borderRadius:7,border:`1px solid ${C.border}`,
+            background:C.surfaceAlt,color:C.red,fontSize:12,display:'flex',
+            alignItems:'center',justifyContent:'center',transition:'all 0.15s'}}>✕</button>
+      </div>
+    </div>
+  );
+}
+
+/* ═══════════════════════════════════════
+   MAIN APP
+═══════════════════════════════════════ */
+function App(){
+  const[tasks,setTasks]=useState(DEFAULT_TASKS);
+  const[algo,setAlgo]=useState('RMS');
+  const[tab,setTab]=useState('simulate');
+  const[simRMS,setSimRMS]=useState(null);
+  const[simEDF,setSimEDF]=useState(null);
+  const[tick,setTick]=useState(0);
+  const[running,setRunning]=useState(false);
+  const[speed,setSpeed]=useState('medium');
+  const timerRef=useRef(null);
+  const maxTick=useRef(0);
+  const SPEED_MAP={slow:900,medium:280,fast:60};
+
+  const[form,setForm]=useState({label:'',C:2,T:8,D:8});
+  const[editId,setEditId]=useState(null);
+
+  function compile(){
+    const r=runFullSim(tasks,'RMS'),e=runFullSim(tasks,'EDF');
+    setSimRMS(r);setSimEDF(e);
+    maxTick.current=Math.max(r.timeline.length,e.timeline.length);
+    setTick(0);setRunning(false);clearInterval(timerRef.current);
+  }
+  useEffect(()=>{compile()},[tasks]);
+
+  useEffect(()=>{
+    clearInterval(timerRef.current);
+    if(running){
+      timerRef.current=setInterval(()=>{
+        setTick(t=>{
+          if(t>=maxTick.current-1){setRunning(false);return t;}
+          return t+1;
+        });
+      },SPEED_MAP[speed]);
+    }
+    return()=>clearInterval(timerRef.current);
+  },[running,speed]);
+
+  const activeSim=algo==='RMS'?simRMS:simEDF;
+  const visTimeline=activeSim?activeSim.timeline.slice(0,tick+1):[];
+  const sched=checkSched(tasks);
+  const hp=tasks.length?hyperperiod(tasks):0;
+
+  // Comparison data
+  const compMetrics=useMemo(()=>{
+    if(!simRMS||!simEDF)return null;
+    return{rms:simRMS.metrics,edf:simEDF.metrics};
+  },[simRMS,simEDF]);
+
+  const cpuLines=useMemo(()=>{
+    if(!simRMS||!simEDF)return{rms:[],edf:[]};
+    function buildCPU(tl){
+      let busy=0;
+      return tl.map((e,i)=>{if(e.type==='run')busy++;return Math.round((busy/(i+1))*100)});
+    }
+    const stp=Math.max(1,Math.floor(simRMS.timeline.length/50));
+    return{
+      rms:buildCPU(simRMS.timeline).filter((_,i)=>i%stp===0),
+      edf:buildCPU(simEDF.timeline).filter((_,i)=>i%stp===0),
+    };
+  },[simRMS,simEDF]);
+
+  const missLines=useMemo(()=>{
+    if(!simRMS||!simEDF)return{rms:[],edf:[]};
+    function buildMiss(logs,N){
+      let c=0;const out=[];
+      for(let i=0;i<N;i++){c+=logs.filter(l=>l.tick===i&&l.type==='miss').length;out.push(c);}
+      const stp=Math.max(1,Math.floor(out.length/50));
+      return out.filter((_,i)=>i%stp===0);
+    }
+    const N=hp*2;
+    return{rms:buildMiss(simRMS.logs,N),edf:buildMiss(simEDF.logs,N)};
+  },[simRMS,simEDF,hp]);
+
+  const taskBreakdown=useMemo(()=>{
+    if(!simRMS||!simEDF||!tasks.length)return[];
+    return tasks.map(t=>({
+      label:t.label,
+      rms:simRMS.logs.filter(l=>l.type==='miss'&&l.msg.includes(t.label)).length,
+      edf:simEDF.logs.filter(l=>l.type==='miss'&&l.msg.includes(t.label)).length,
+    }));
+  },[simRMS,simEDF,tasks]);
+
+  function addTask(){
+    if(!form.label.trim())return;
+    const C=Math.max(1,+form.C),T=Math.max(C,+form.T),D=Math.max(1,+form.D);
+    const color=TASK_PALETTE[colorIdx%TASK_PALETTE.length];colorIdx++;
+    setTasks(ts=>[...ts,{id:'t'+Date.now(),label:form.label.trim(),C,T,D,color}]);
+    setForm({label:'',C:2,T:8,D:8});
+  }
+  function removeTask(id){setTasks(ts=>ts.filter(t=>t.id!==id))}
+  function startEdit(t){setEditId(t.id);setForm({label:t.label,C:t.C,T:t.T,D:t.D})}
+  function saveEdit(){
+    if(!form.label.trim())return;
+    const C=Math.max(1,+form.C),T=Math.max(C,+form.T),D=Math.max(1,+form.D);
+    setTasks(ts=>ts.map(t=>t.id===editId?{...t,label:form.label.trim(),C,T,D}:t));
+    setEditId(null);setForm({label:'',C:2,T:8,D:8});
+  }
+  function cancelEdit(){setEditId(null);setForm({label:'',C:2,T:8,D:8})}
+
+  const cpuUtil=activeSim&&activeSim.metrics.total>0
+    ?(activeSim.metrics.cpuBusy/activeSim.metrics.total*100):0;
+
+  /* ── RENDER ── */
+  return(
+    <div style={{minHeight:'100vh',background:C.bg}}>
+
+      {/* HEADER */}
+      <header style={{background:'rgba(255,255,255,0.9)',backdropFilter:'blur(16px)',
+        borderBottom:`1px solid ${C.border}`,position:'sticky',top:0,zIndex:100,
+        boxShadow:`0 2px 16px rgba(59,91,219,0.06)`}}>
+        <div style={{maxWidth:1440,margin:'0 auto',padding:'0 28px',height:62,
+          display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+
+          <div style={{display:'flex',alignItems:'center',gap:13}}>
+            <div style={{width:38,height:38,borderRadius:11,
+              background:`linear-gradient(135deg,${C.blue},${C.red})`,
+              display:'flex',alignItems:'center',justifyContent:'center',
+              fontSize:18,boxShadow:`0 4px 14px ${C.blue}50`,flexShrink:0}}>⚡</div>
+            <div>
+              <div style={{fontSize:17,fontWeight:800,color:C.ink1,letterSpacing:'-0.02em',lineHeight:1.2}}>
+                RT Scheduler <span style={{color:C.blue}}>Pro</span>
+              </div>
+              <div style={{fontSize:10,color:C.ink3,fontFamily:'JetBrains Mono,monospace',
+                fontWeight:500,letterSpacing:'0.04em',marginTop:1}}>
+                RMS · EDF · Real-Time OS Simulator
+              </div>
+            </div>
+          </div>
+
+          {/* Tabs */}
+          <nav style={{display:'flex',gap:2,background:C.surfaceAlt,padding:4,
+            borderRadius:12,border:`1px solid ${C.border}`}}>
+            {[['simulate','Simulate'],['compare','Compare Algorithms'],['theory','Theory']].map(([id,lbl])=>(
+              <button key={id} onClick={()=>setTab(id)} style={{
+                padding:'7px 20px',borderRadius:9,border:'none',
+                background:tab===id?C.surface:'transparent',
+                color:tab===id?C.ink1:C.ink3,
+                fontSize:13,fontWeight:tab===id?700:500,
+                boxShadow:tab===id?C.shadow:'none',
+                transition:'all 0.18s',letterSpacing:'-0.01em',
+              }}>{lbl}</button>
+            ))}
+          </nav>
+
+          {/* Status */}
+          <div style={{display:'flex',alignItems:'center',gap:10}}>
+            <div style={{display:'flex',alignItems:'center',gap:7,padding:'7px 14px',
+              borderRadius:22,background:running?C.tealXL:C.surfaceAlt,
+              border:`1.5px solid ${running?C.teal:C.border}`}}>
+              <div className={running?'pulse':''} style={{width:8,height:8,borderRadius:'50%',
+                background:running?C.teal:C.ink3}}/>
+              <span style={{fontSize:12,fontWeight:700,color:running?C.teal:C.ink3}}>
+                {running?'Running':tick>0?'Paused':'Ready'}
+              </span>
+            </div>
+            <div style={{padding:'7px 14px',background:C.surfaceAlt,borderRadius:22,
+              border:`1px solid ${C.border}`,fontSize:12,fontWeight:600,
+              fontFamily:'JetBrains Mono,monospace',color:C.ink2}}>
+              t = {tick}
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main style={{maxWidth:1440,margin:'0 auto',padding:'24px 28px'}}>
+
+        {/* ══ SIMULATE TAB ══ */}
+        {tab==='simulate'&&(
+          <div style={{display:'grid',gridTemplateColumns:'310px 1fr',gap:20,alignItems:'start'}}>
+
+            {/* LEFT */}
+            <div style={{display:'flex',flexDirection:'column',gap:16}}>
+              <Card>
+                <SectionHead>{editId?'Edit Process':'Add Process'}</SectionHead>
+                <div style={{marginBottom:13}}>
+                  <div style={{fontSize:11,fontWeight:700,color:C.ink3,
+                    letterSpacing:'0.07em',textTransform:'uppercase',marginBottom:6}}>
+                    Process Label
+                  </div>
+                  <input value={form.label} onChange={e=>setForm(f=>({...f,label:e.target.value}))}
+                    placeholder="e.g. T4" style={FI}
+                    onFocus={e=>{e.target.style.borderColor=C.blue;e.target.style.boxShadow=`0 0 0 3px ${C.blue}20`}}
+                    onBlur={e=>{e.target.style.borderColor=C.border;e.target.style.boxShadow='none'}}/>
+                </div>
+                <div style={{display:'grid',gridTemplateColumns:'1fr 1fr 1fr',gap:10,marginBottom:13}}>
+                  {[['C','Exec Time'],['T','Period'],['D','Deadline']].map(([k,l])=>(
+                    <div key={k}>
+                      <div style={{fontSize:11,fontWeight:700,color:C.ink3,letterSpacing:'0.07em',
+                        textTransform:'uppercase',marginBottom:6}}>{l}</div>
+                      <input type="number" min={1} max={99} value={form[k]}
+                        onChange={e=>setForm(f=>({...f,[k]:+e.target.value}))}
+                        style={{...FI,textAlign:'center'}}
+                        onFocus={e=>{e.target.style.borderColor=C.blue;e.target.style.boxShadow=`0 0 0 3px ${C.blue}20`}}
+                        onBlur={e=>{e.target.style.borderColor=C.border;e.target.style.boxShadow='none'}}/>
+                    </div>
+                  ))}
+                </div>
+                {form.C>0&&form.T>0&&(
+                  <div style={{display:'flex',justifyContent:'space-between',
+                    background:C.blueXL,borderRadius:C.rSm,padding:'8px 13px',
+                    marginBottom:14,border:`1px solid ${C.blue}30`}}>
+                    <span style={{fontSize:12,fontWeight:600,color:C.ink2}}>Utilization U = C/T</span>
+                    <span style={{fontSize:13,fontWeight:800,color:C.blue,
+                      fontFamily:'JetBrains Mono,monospace'}}>
+                      {(form.C/Math.max(form.T,1)).toFixed(3)}
+                    </span>
+                  </div>
+                )}
+                <div style={{display:'flex',gap:8}}>
+                  {editId?(
+                    <>
+                      <Btn onClick={saveEdit} color={C.blue} style={{flex:1,justifyContent:'center'}}>✓ Save</Btn>
+                      <Btn onClick={cancelEdit} color={C.ink3} ghost>✕</Btn>
+                    </>
+                  ):(
+                    <Btn onClick={addTask} color={C.blue} style={{width:'100%',justifyContent:'center'}}>
+                      + Add Process
+                    </Btn>
+                  )}
+                </div>
+              </Card>
+
+              <Card>
+                <SectionHead right={<Tag color={C.blue}>{tasks.length} tasks</Tag>}>
+                  Processes
+                </SectionHead>
+                {tasks.map(t=><TaskRow key={t.id} task={t} onEdit={startEdit} onRemove={removeTask}/>)}
+                {!tasks.length&&(
+                  <div style={{textAlign:'center',padding:'20px 0',color:C.ink3,fontSize:13}}>
+                    No processes. Add one above.
+                  </div>
+                )}
+
+                {tasks.length>0&&(
+                  <div style={{marginTop:14,padding:'12px 14px',borderRadius:C.rSm,
+                    background:sched.ok?C.tealXL:C.redXL,
+                    border:`1.5px solid ${sched.ok?C.teal:C.red}`}}>
+                    <div style={{display:'flex',justifyContent:'space-between',marginBottom:6,fontSize:13}}>
+                      <span style={{fontWeight:700,color:C.ink2}}>Total Utilization</span>
+                      <span style={{fontWeight:800,color:sched.ok?C.teal:C.red,
+                        fontFamily:'JetBrains Mono,monospace'}}>
+                        {sched.U.toFixed(4)}
+                      </span>
+                    </div>
+                    <div style={{height:6,background:C.border,borderRadius:3,overflow:'hidden'}}>
+                      <div style={{width:`${Math.min(sched.U*100,100)}%`,height:'100%',
+                        background:sched.ok?C.teal:C.red,borderRadius:3,transition:'width 0.4s'}}/>
+                    </div>
+                    <div style={{fontSize:11,color:sched.ok?C.teal:C.red,marginTop:6,fontWeight:600}}>
+                      {sched.ok?`✓ RMS Schedulable (bound ${sched.bound.toFixed(3)})`:`✗ Exceeds RMS bound ${sched.bound.toFixed(3)}`}
+                    </div>
+                  </div>
+                )}
+              </Card>
+            </div>
+
+            {/* RIGHT */}
+            <div style={{display:'flex',flexDirection:'column',gap:16}}>
+              {/* Controls */}
+              <Card style={{padding:'16px 20px'}}>
+                <div style={{display:'flex',alignItems:'center',gap:12,flexWrap:'wrap'}}>
+                  {/* Algo toggle */}
+                  <div style={{display:'flex',background:C.surfaceAlt,borderRadius:C.rSm,
+                    padding:3,border:`1px solid ${C.border}`}}>
+                    {['RMS','EDF'].map(a=>(
+                      <button key={a} onClick={()=>setAlgo(a)} style={{
+                        padding:'7px 22px',borderRadius:7,border:'none',
+                        background:algo===a?a==='RMS'?C.blue:C.red:'transparent',
+                        color:algo===a?'#fff':C.ink3,
+                        fontSize:13,fontWeight:700,transition:'all 0.18s',
+                        boxShadow:algo===a?`0 2px 8px ${a==='RMS'?C.blue:C.red}40`:'none',
+                      }}>{a}</button>
+                    ))}
+                  </div>
+                  {/* Speed */}
+                  <div style={{display:'flex',background:C.surfaceAlt,borderRadius:C.rSm,
+                    padding:3,border:`1px solid ${C.border}`}}>
+                    {['slow','medium','fast'].map(s=>(
+                      <button key={s} onClick={()=>setSpeed(s)} style={{
+                        padding:'6px 14px',borderRadius:7,border:'none',
+                        background:speed===s?C.surface:'transparent',
+                        color:speed===s?C.ink1:C.ink3,
+                        fontSize:12,fontWeight:speed===s?700:500,
+                        textTransform:'capitalize',transition:'all 0.18s',
+                        boxShadow:speed===s?C.shadow:'none',
+                      }}>{s}</button>
+                    ))}
+                  </div>
+                  <div style={{width:1,height:28,background:C.border}}/>
+                  <Btn onClick={()=>{if(tick>=maxTick.current-1)setTick(0);setRunning(true)}}
+                    color={C.blue} disabled={running}>▶ Start</Btn>
+                  <Btn onClick={()=>setRunning(false)} color={C.amber}>⏸ Pause</Btn>
+                  <Btn onClick={()=>{if(tick<maxTick.current-1)setTick(t=>t+1)}} color={C.teal}>⏭ Step</Btn>
+                  <Btn onClick={()=>{setTick(0);setRunning(false)}} color={C.ink3} ghost>↺ Reset</Btn>
+                  <div style={{marginLeft:'auto',display:'flex',gap:8,alignItems:'center'}}>
+                    <span style={{fontSize:12,color:C.ink3,fontFamily:'JetBrains Mono,monospace',fontWeight:500}}>
+                      HP={hp}
+                    </span>
+                    {activeSim&&(
+                      <Tag color={activeSim.metrics.misses>0?C.red:C.teal}>
+                        {activeSim.metrics.misses} miss{activeSim.metrics.misses!==1?'es':''}
+                      </Tag>
+                    )}
+                  </div>
+                </div>
+                {/* Progress */}
+                {maxTick.current>0&&(
+                  <div style={{marginTop:14}}>
+                    <div style={{height:6,background:C.surfaceAlt,borderRadius:3,
+                      overflow:'hidden',border:`1px solid ${C.border}`}}>
+                      <div style={{
+                        width:`${(tick/maxTick.current)*100}%`,height:'100%',
+                        background:`linear-gradient(90deg,${algo==='RMS'?C.blue:C.red},${algo==='RMS'?C.blueL:C.redL})`,
+                        borderRadius:3,transition:'width 0.12s',
+                      }}/>
+                    </div>
+                    <div style={{display:'flex',justifyContent:'space-between',marginTop:5,
+                      fontSize:11,fontFamily:'JetBrains Mono,monospace',color:C.ink3,fontWeight:500}}>
+                      <span>t=0</span>
+                      <span style={{color:algo==='RMS'?C.blue:C.red,fontWeight:700}}>
+                        {algo} — t={tick} / {maxTick.current}
+                      </span>
+                      <span>t={maxTick.current}</span>
+                    </div>
+                  </div>
+                )}
+              </Card>
+
+              {/* Gantt */}
+              <Card>
+                <SectionHead right={<Tag color={algo==='RMS'?C.blue:C.red}>{algo}</Tag>}>
+                  Gantt Chart
+                </SectionHead>
+                <div style={{display:'flex',gap:18,marginBottom:12,fontSize:11,
+                  fontWeight:600,color:C.ink3,flexWrap:'wrap'}}>
+                  <span>■ Execution block</span>
+                  <span style={{color:C.red}}>— Current tick cursor</span>
+                  <span style={{color:'#94A3B8'}}>░ Idle CPU</span>
+                </div>
+                {activeSim?(
+                  <div style={{overflowX:'auto',borderRadius:C.rSm,
+                    border:`1px solid ${C.border}`,background:'#FAFBFF'}}>
+                    <GanttCanvas timeline={visTimeline} tasks={tasks} tick={tick}/>
+                  </div>
+                ):(
+                  <div style={{textAlign:'center',padding:50,color:C.ink3,fontSize:14}}>
+                    Add tasks to begin
+                  </div>
+                )}
+              </Card>
+
+              {/* Metric cards */}
+              {activeSim&&(
+                <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:12}}>
+                  <MetricBox label="CPU Utilization" value={`${cpuUtil.toFixed(1)}%`}
+                    color={cpuUtil>90?C.red:C.teal}/>
+                  <MetricBox label="Deadline Misses" value={activeSim.metrics.misses}
+                    color={activeSim.metrics.misses>0?C.red:C.teal}/>
+                  <MetricBox label="Preemptions" value={activeSim.metrics.preemptions} color={C.amber}/>
+                  <MetricBox label="Total Ticks" value={activeSim.metrics.total} color={C.blue}/>
+                </div>
+              )}
+
+              {/* Log */}
+              {activeSim&&(
+                <Card>
+                  <SectionHead right={
+                    <Tag color={C.ink3}>{activeSim.logs.filter(l=>l.tick<=tick).length} events</Tag>
+                  }>Event Log</SectionHead>
+                  <LogPanel logs={activeSim.logs.filter(l=>l.tick<=tick)}/>
+                </Card>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ══ COMPARE TAB ══ */}
+        {tab==='compare'&&(
+          <div style={{display:'flex',flexDirection:'column',gap:20}}>
+
+            {/* Side-by-side hero */}
+            <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:16}}>
+              {[
+                ['Rate Monotonic','RMS',simRMS,C.blue],
+                ['Earliest Deadline First','EDF',simEDF,C.red],
+              ].map(([name,short,sim,color])=>(
+                <Card key={short} accent={color}>
+                  <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:16}}>
+                    <div>
+                      <div style={{fontSize:11,fontWeight:700,color:C.ink3,
+                        textTransform:'uppercase',letterSpacing:'0.06em',marginBottom:3}}>{short}</div>
+                      <div style={{fontSize:17,fontWeight:800,color:C.ink1}}>{name}</div>
+                    </div>
+                    <Tag color={color}>{short}</Tag>
+                  </div>
+                  {sim?(
+                    <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:10}}>
+                      {[
+                        ['CPU Util',(sim.metrics.cpuBusy/sim.metrics.total*100).toFixed(1)+'%'],
+                        ['Misses',sim.metrics.misses],
+                        ['Preemptions',sim.metrics.preemptions],
+                      ].map(([l,v])=>(
+                        <div key={l} style={{background:C.surfaceAlt,borderRadius:C.rSm,
+                          padding:'11px 13px',border:`1px solid ${C.border}`}}>
+                          <div style={{fontSize:10,fontWeight:700,color:C.ink3,
+                            textTransform:'uppercase',letterSpacing:'0.06em',marginBottom:4}}>{l}</div>
+                          <div style={{fontSize:24,fontWeight:800,color,
+                            fontFamily:'JetBrains Mono,monospace'}}>{v}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ):(
+                    <div style={{color:C.ink3,fontSize:13}}>Add tasks to see data</div>
+                  )}
+                </Card>
+              ))}
+            </div>
+
+            {/* Gauges + donuts */}
+            {compMetrics&&(
+              <Card>
+                <SectionHead>Visual Comparison</SectionHead>
+                <div style={{display:'flex',justifyContent:'space-around',flexWrap:'wrap',gap:24}}>
+                  <Gauge value={(compMetrics.rms.cpuBusy/compMetrics.rms.total)*100}
+                    color={C.blue} label="RMS CPU Util" sub="Rate Monotonic"/>
+                  <Gauge value={(compMetrics.edf.cpuBusy/compMetrics.edf.total)*100}
+                    color={C.red} label="EDF CPU Util" sub="Earliest Deadline"/>
+                  <DonutChart rms={compMetrics.rms.preemptions} edf={compMetrics.edf.preemptions}
+                    title="Preemptions Split"/>
+                  <DonutChart rms={compMetrics.rms.misses} edf={compMetrics.edf.misses}
+                    title="Deadline Misses Split"/>
+                </div>
+              </Card>
+            )}
+
+            {/* Line charts */}
+            {cpuLines.rms.length>1&&(
+              <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:16}}>
+                <Card>
+                  <LineChart rmsData={cpuLines.rms} edfData={cpuLines.edf}
+                    title="CPU Utilization Over Time (%)"/>
+                </Card>
+                <Card>
+                  <LineChart rmsData={missLines.rms} edfData={missLines.edf}
+                    title="Cumulative Deadline Misses Over Time"/>
+                </Card>
+              </div>
+            )}
+
+            {/* Bar + schedulability */}
+            <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:16}}>
+              <Card>
+                <BarChart data={taskBreakdown} title="Deadline Misses per Process"/>
+              </Card>
+              <Card>
+                <SectionHead>Schedulability Analysis</SectionHead>
+                {tasks.length>0?(
+                  <div style={{display:'flex',flexDirection:'column',gap:12}}>
+                    {[
+                      ['RMS — Liu & Layland Bound',sched.ok,`U = ${sched.U.toFixed(4)} ≤ ${sched.bound.toFixed(4)}`,C.blue],
+                      ['EDF Utilization Test',sched.U<=1,`U = ${sched.U.toFixed(4)} ≤ 1.0`,C.red],
+                    ].map(([title,ok,detail,color])=>(
+                      <div key={title} style={{padding:'14px 16px',borderRadius:C.rSm,
+                        background:ok?C.tealXL:C.redXL,
+                        border:`1.5px solid ${ok?C.teal:C.red}`}}>
+                        <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:6}}>
+                          <span style={{fontSize:18}}>{ok?'✅':'❌'}</span>
+                          <span style={{fontSize:13,fontWeight:800,color:ok?C.teal:C.red}}>{title}</span>
+                        </div>
+                        <div style={{fontSize:12,fontFamily:'JetBrains Mono,monospace',
+                          fontWeight:500,color:C.ink3,marginBottom:4}}>{detail}</div>
+                        <div style={{fontSize:12,fontWeight:700,color:ok?C.teal:C.red}}>
+                          {ok?'All deadlines guaranteed':'May miss deadlines'}
+                        </div>
+                      </div>
+                    ))}
+                    {/* Utilization bar */}
+                    <div style={{marginTop:4}}>
+                      <div style={{display:'flex',justifyContent:'space-between',
+                        marginBottom:6,fontSize:12,fontWeight:600,color:C.ink2}}>
+                        <span>Total U = {sched.U.toFixed(4)}</span>
+                        <span style={{color:C.blue}}>RMS bound = {sched.bound.toFixed(4)}</span>
+                      </div>
+                      <div style={{height:10,background:C.surfaceAlt,borderRadius:5,
+                        overflow:'visible',position:'relative',border:`1px solid ${C.border}`}}>
+                        <div style={{width:`${Math.min(sched.U*100,100)}%`,height:'100%',
+                          background:sched.ok?C.teal:C.red,borderRadius:5,transition:'width 0.5s'}}/>
+                        {/* Bound marker */}
+                        <div style={{position:'absolute',left:`${sched.bound*100}%`,
+                          top:'-6px',width:2,height:'calc(100% + 12px)',background:C.blue}}>
+                          <span style={{position:'absolute',top:'-16px',left:-14,
+                            fontSize:9,fontWeight:700,color:C.blue,
+                            fontFamily:'JetBrains Mono,monospace',whiteSpace:'nowrap'}}>
+                            bound
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ):(
+                  <div style={{color:C.ink3,fontSize:13}}>Add tasks to see analysis</div>
+                )}
+              </Card>
+            </div>
+          </div>
+        )}
+
+        {/* ══ THEORY TAB ══ */}
+        {tab==='theory'&&(
+          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:20}}>
+
+            <div style={{display:'flex',flexDirection:'column',gap:16}}>
+              <Card accent={C.blue}>
+                <div style={{fontSize:16,fontWeight:800,color:C.blue,marginBottom:14}}>
+                  Rate Monotonic Scheduling (RMS)
+                </div>
+                <TTable rows={[
+                  ['Priority Type','Static — fixed at design time'],
+                  ['Priority Rule','Shorter period → higher priority'],
+                  ['Optimal For','Fixed-priority preemptive schemes'],
+                  ['Schedulability','U ≤ n(2^(1/n) − 1)'],
+                  ['Max Utilization','≈ 69.3% as n → ∞ (ln 2)'],
+                  ['Overload Behavior','Predictable — low-priority tasks miss first'],
+                  ['Implementation','Simple — offline priority assignment'],
+                ]}/>
+              </Card>
+
+              <Card>
+                <div style={{fontSize:15,fontWeight:800,color:C.ink1,marginBottom:14}}>
+                  Key Formulas
+                </div>
+                <div style={{background:C.surfaceAlt,borderRadius:C.rSm,
+                  padding:'16px 18px',border:`1px solid ${C.border}`,
+                  fontFamily:'JetBrains Mono,monospace',fontSize:13,
+                  color:C.ink2,lineHeight:2.2}}>
+                  {[
+                    ['RMS Bound','U ≤ n · (2^(1/n) − 1) → ln(2) ≈ 0.693',C.blue],
+                    ['EDF Bound','U ≤ 1.0  (necessary & sufficient)',C.red],
+                    ['Utilization','U = Σ Cᵢ / Tᵢ',C.teal],
+                    ['Hyperperiod','HP = LCM(T₁, T₂, …, Tₙ)',C.amber],
+                    ['Abs Deadline','= release_time + Dᵢ',C.violet],
+                    ['Complexity','O(N · n) — N ticks, n tasks',C.ink3],
+                  ].map(([k,v,color])=>(
+                    <div key={k} style={{display:'grid',gridTemplateColumns:'140px 1fr',gap:12}}>
+                      <span style={{color,fontWeight:600}}>{k}</span>
+                      <span style={{color:C.ink2}}>{v}</span>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            </div>
+
+            <div style={{display:'flex',flexDirection:'column',gap:16}}>
+              <Card accent={C.red}>
+                <div style={{fontSize:16,fontWeight:800,color:C.red,marginBottom:14}}>
+                  Earliest Deadline First (EDF)
+                </div>
+                <TTable rows={[
+                  ['Priority Type','Dynamic — recomputed every tick'],
+                  ['Priority Rule','Earliest absolute deadline runs next'],
+                  ['Optimal For','All preemptive uniprocessor schemes'],
+                  ['Schedulability','U ≤ 1.0  (necessary & sufficient)'],
+                  ['Max Utilization','100% CPU — fully optimal'],
+                  ['Overload Behavior','Chaotic — unpredictable cascade failures'],
+                  ['Implementation','Higher cost — runtime re-computation'],
+                ]}/>
+              </Card>
+
+              <Card>
+                <div style={{fontSize:15,fontWeight:800,color:C.ink1,marginBottom:14}}>
+                  Concepts Glossary
+                </div>
+                <div style={{display:'flex',flexDirection:'column',gap:0}}>
+                  {[
+                    ['C (WCET)','Worst-case execution time per job instance'],
+                    ['T (Period)','New job instance released every T time units'],
+                    ['D (Deadline)','Job must complete within D units of release'],
+                    ['Preemption','Running task is forcibly paused for higher-priority task'],
+                    ['Hyperperiod','LCM of all task periods — schedule repeats after this'],
+                    ['Missed Deadline','Absolute deadline passes before job execution completes'],
+                    ['CPU Utilization','Fraction of time CPU is executing a task (not idle)'],
+                    ['Schedulability','Guarantee that all tasks will always meet their deadlines'],
+                  ].map(([term,def],i)=>(
+                    <div key={term} style={{
+                      display:'grid',gridTemplateColumns:'140px 1fr',gap:12,
+                      padding:'9px 0',
+                      borderBottom:i<7?`1px solid ${C.border}`:'none',
+                    }}>
+                      <span style={{fontSize:13,fontWeight:700,color:C.blue,
+                        fontFamily:'JetBrains Mono,monospace'}}>{term}</span>
+                      <span style={{fontSize:12,color:C.ink2,lineHeight:1.5}}>{def}</span>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function TTable({rows}){
+  return(
+    <table style={{width:'100%',borderCollapse:'collapse'}}>
+      {rows.map(([k,v],i)=>(
+        <tr key={k} style={{borderBottom:`1px solid ${C.border}`}}>
+          <td style={{padding:'8px 0',color:C.ink1,fontWeight:700,
+            paddingRight:16,whiteSpace:'nowrap',fontSize:13,width:160,
+            verticalAlign:'top'}}>{k}</td>
+          <td style={{padding:'8px 0',color:C.ink2,fontSize:13,lineHeight:1.5}}>{v}</td>
+        </tr>
+      ))}
+    </table>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
